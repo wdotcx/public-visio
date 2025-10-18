@@ -1,40 +1,82 @@
 #
 # Import SVG files as Visio stencils
-# New-VisioStencil (Get-ChildItem "*.svg" -Recurse) -StencilPath "..\CiscoSafe.vssx"
+# Usage: Get-ChildItem "*.svg" -Recurse | New-VisioStencil -StencilPath "..\Architecture Icons.vssx"
 #
+#Requires -Version 5.1
 using namespace Microsoft.Office.Interop.Visio
 
-function Initialize-VisioStencil {    # Stupid Americanisation Get-Verb
+[CmdletBinding()]
+param()
+
+# Configuration constants
+$script:ScaleFactor = 0.5
+$script:DefaultStencilType = "vssx"
+$script:DefaultFontName = "Segoe UI"
+$script:DefaultFontSize = "8 pt"
+
+function Initialize-VisioStencil {
     [CmdletBinding()]
+    [OutputType([System.Object[]])]
     param(
-        [string]$StencilType = "vssx"    # Visio stencil file format, default vssx
+        [ValidateSet("vssx", "vss")]
+        [string]$StencilType = $script:DefaultStencilType
     )
 
-    try {
-        $visioApplication = New-Object -ComObject Visio.Application    # Create new instance of Visio Application
-    }
-    catch {
-        Write-Error "Could not create Visio Application instance, Visio is installed?"
-        throw "Initialisation Error: Could not create Visio Application instance."
-    }
+    $visioApplication = $null
+    $visioStencil = $null
 
     try {
-        $visioStencil = $visioApplication.Documents.Add($StencilType)    # Add new stencil document
+        Write-Verbose "Creating Visio Application instance..."
+        $visioApplication = New-Object -ComObject Visio.Application
+        $visioApplication.Visible = $false  # Hide Visio during processing
+        
+        Write-Verbose "Adding new stencil document of type: $StencilType"
+        $visioStencil = $visioApplication.Documents.Add($StencilType)
+        
+        return @($visioApplication, $visioStencil)
     }
     catch {
-        Write-Error "Failed to add new stencil."
-        $visioApplication.Quit()
-        [System.Runtime.Interopservices.Marshal]::ReleaseComObject($visioApplication) | Out-Null
-        Remove-Variable visioApplication
-        throw "Initialisation Error: Failed to add new stencil."
+        $errorMessage = if ($_.Exception.Message -match "0x800401F3") {
+            "Visio is not installed or not properly registered. Please install Microsoft Visio."
+        }
+        elseif ($_.Exception.Message -match "0x80040154") {
+            "Visio COM components are not available. Please repair your Visio installation."
+        }
+        else {
+            "Could not create Visio Application instance: $($_.Exception.Message)"
+        }
+        
+        # Cleanup on failure
+        if ($visioStencil) { 
+            try { $visioStencil.Close() } catch { }
+            Close-ComObject $visioStencil 
+        }
+        if ($visioApplication) { 
+            try { $visioApplication.Quit() } catch { }
+            Close-ComObject $visioApplication 
+        }
+        
+        Write-Error $errorMessage -ErrorAction Stop
     }
-
-    return $visioApplication, $visioStencil
 }
 
-function Close-ComObject($comObject) {
-    if ($null -ne $comObject -and $comObject -is [System.__ComObject]) {
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($comObject) | Out-Null
+function Close-ComObject {
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipeline = $true)]
+        [AllowNull()]
+        $ComObject
+    )
+    
+    Process {
+        if ($null -ne $ComObject -and $ComObject -is [System.__ComObject]) {
+            try {
+                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ComObject)
+            }
+            catch {
+                Write-Warning "Failed to release COM object: $_"
+            }
+        }
     }
 }
 
@@ -42,31 +84,80 @@ function Import-SvgFile {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [ValidateScript({ Test-Path $_ -PathType Leaf })]
-        [System.IO.FileInfo]$svgFile,
+        [ValidateScript({ 
+            if (-not (Test-Path $_ -PathType Leaf)) {
+                throw "File '$_' does not exist."
+            }
+            if ($_.Extension -ne '.svg') {
+                throw "File '$_' is not an SVG file."
+            }
+            return $true
+        })]
+        [System.IO.FileInfo]$SvgFile,
 
         [Parameter(Mandatory = $true)]
-        [ref]$VisioMaster
+        [ValidateNotNull()]
+        $VisioMasters,
+
+        [Parameter(Mandatory = $false)]
+        [hashtable]$ImportedNames = @{}
     )
 
     try {
-        $masterName = $svgFile.BaseName
-        $addMaster = $VisioMaster.Value.Add()
-        $addMaster.Name = $masterName
-        $importShape = $addMaster.Import($svgFile.FullName)
-
-        Set-ShapeSize -Shape $importShape
-
-        try {
-            Set-ShapeData -Shape $importShape
-        }
-        catch {
-            Write-Warning "Failed to set properties for shape: $masterName from file: $($svgFile.FullName) - $_"
-        }
+        # Generate unique master name
+        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($SvgFile.Name)
+        $masterName = Get-UniqueMasterName -BaseName $baseName -ImportedNames $ImportedNames
+        
+        Write-Verbose "Importing SVG: $($SvgFile.Name) as master: $masterName"
+        
+        $master = $VisioMasters.Add()
+        $master.Name = $masterName
+        
+        # Import the SVG file
+        $shape = $master.Import($SvgFile.FullName)
+        
+        # Configure the shape
+        Set-ShapeSize -Shape $shape -ScaleFactor $script:ScaleFactor
+        Set-ShapeData -Shape $shape
+        
+        $ImportedNames[$masterName] = $true
+        
+        Write-Verbose "Successfully imported: $masterName"
+        return $masterName
     }
     catch {
-        throw "Failed to import SVG file: $($svgFile.FullName) - $_"
+        $errorMsg = "Failed to import SVG file '$($SvgFile.FullName)': $($_.Exception.Message)"
+        Write-Error $errorMsg
+        throw $errorMsg
     }
+}
+
+function Get-UniqueMasterName {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BaseName,
+        
+        [Parameter(Mandatory = $true)]
+        [hashtable]$ImportedNames
+    )
+    
+    # Sanitize the name for Visio (remove invalid characters)
+    $sanitizedName = $BaseName -replace '[\\/:*?"<>|]', '_'
+    
+    if (-not $ImportedNames.ContainsKey($sanitizedName)) {
+        return $sanitizedName
+    }
+    
+    # Find unique name by appending counter
+    $counter = 1
+    do {
+        $uniqueName = "${sanitizedName}_$counter"
+        $counter++
+    } while ($ImportedNames.ContainsKey($uniqueName))
+    
+    return $uniqueName
 }
 
 function Set-ShapeSize {
@@ -74,84 +165,194 @@ function Set-ShapeSize {
     param(
         [Parameter(Mandatory = $true)]
         [ValidateNotNull()]
-        $Shape
+        $Shape,
+        
+        [Parameter(Mandatory = $false)]
+        [ValidateRange(0.1, 10.0)]
+        [double]$ScaleFactor = $script:ScaleFactor
     )
 
-    $scaleFactor = 0.5    # Define constant for the scale factor to adjust shape size
-    $oldWidth = $Shape.CellsU("Width").ResultIU    # Retrieve the current width of shape
-    $Shape.CellsU("Width").ResultIU = $scaleFactor    # Scale the width of shape by the defined scale factor
-    $Shape.CellsU("Height").ResultIU *= $scaleFactor / $oldWidth    # Adjust the height to maintain the aspect ratio based on the new width
-    $Shape.CellsSrc([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowGroup, [VisCellIndices]::visGroupSelectMode).FormulaU = "0"    # Set the group select mode to none (0) to prevent the shape from being selected as a group
+    try {
+        $oldWidth = $Shape.CellsU("Width").ResultIU
+        
+        if ($oldWidth -le 0) {
+            Write-Warning "Invalid shape width detected, skipping size adjustment"
+            return
+        }
+        
+        # Scale width and maintain aspect ratio
+        $Shape.CellsU("Width").ResultIU = $ScaleFactor
+        $Shape.CellsU("Height").ResultIU *= $ScaleFactor / $oldWidth
+        
+        # Prevent group selection behavior
+        $Shape.CellsSrc(
+            [VisSectionIndices]::visSectionObject, 
+            [VisRowIndices]::visRowGroup, 
+            [VisCellIndices]::visGroupSelectMode
+        ).FormulaU = "0"
+        
+        Write-Verbose "Shape resized with scale factor: $ScaleFactor"
+    }
+    catch {
+        Write-Warning "Failed to set shape size: $($_.Exception.Message)"
+        throw
+    }
 }
 
 function Set-ShapeData {
+    [CmdletBinding()]
     param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNull()]
         $Shape
     )
 
-    # https://learn.microsoft.com/en-us/previous-versions/office/developer/office-xp/aa200961(v=office.10)
+    try {
+        # Add connection points section
+        if (-not $Shape.SectionExists([VisSectionIndices]::visSectionConnectionPts, $false)) {
+            $Shape.AddSection([VisSectionIndices]::visSectionConnectionPts) | Out-Null
+        }
 
-    # Add connection points
-    $Shape.AddSection([VisSectionIndices]::visSectionConnectionPts) | Out-Null
-
-    # Position for connection points
-    $leftRightPositions = @('0.25', '0.5', '0.75')
-    $topBottomPositions = @('0.25', '0.5', '0.75')
-
-    # Add connection points left and right sides
-    foreach ($pos in $leftRightPositions) {
-        # Left
-        $Shape.AddRow([VisSectionIndices]::visSectionConnectionPts, [VisRowIndices]::visRowLast, [VisRowTags]::visTagDefault) | Out-Null
-        $rowIndex = $Shape.RowCount([VisSectionIndices]::visSectionConnectionPts) - 1
-        $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctX).FormulaU = "0"
-        $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctY).FormulaU = "$pos*Height"
-
-        # Right
-        $Shape.AddRow([VisSectionIndices]::visSectionConnectionPts, [VisRowIndices]::visRowLast, [VisRowTags]::visTagDefault) | Out-Null
-        $rowIndex = $Shape.RowCount([VisSectionIndices]::visSectionConnectionPts) - 1
-        $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctX).FormulaU = "Width"
-        $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctY).FormulaU = "$pos*Height"
+        # Add connection points with improved positioning
+        Add-ConnectionPoints -Shape $Shape
+        
+        # Configure connector behavior
+        Set-ConnectorBehavior -Shape $Shape
+        
+        # Add text control
+        Add-TextControl -Shape $Shape
+        
+        # Set text formatting
+        Set-TextFormatting -Shape $Shape
+        
+        # Set text transformation
+        Set-TextTransformation -Shape $Shape
+        
+        Write-Verbose "Shape data configuration completed"
     }
-
-    # Add connection points top and bottom sides
-    foreach ($pos in $topBottomPositions) {
-        # Top
-        $Shape.AddRow([VisSectionIndices]::visSectionConnectionPts, [VisRowIndices]::visRowLast, [VisRowTags]::visTagDefault) | Out-Null
-        $rowIndex = $Shape.RowCount([VisSectionIndices]::visSectionConnectionPts) - 1
-        $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctX).FormulaU = "$pos*Width"
-        $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctY).FormulaU = "Height"
-
-        # Bottom
-        $Shape.AddRow([VisSectionIndices]::visSectionConnectionPts, [VisRowIndices]::visRowLast, [VisRowTags]::visTagDefault) | Out-Null
-        $rowIndex = $Shape.RowCount([VisSectionIndices]::visSectionConnectionPts) - 1
-        $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctX).FormulaU = "$pos*Width"
-        $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctY).FormulaU = "0"
+    catch {
+        Write-Warning "Failed to set shape data: $($_.Exception.Message)"
+        throw
     }
+}
 
-    # Make dynamic connector connect to the bounding box instead of the shape's geometry
-    $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowShapeLayout, [VisCellIndices]::visSLOConFixedCode).FormulaU = [VisCellVals]::visSLOFixedNoFoldToShape
+function Add-ConnectionPoints {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Shape
+    )
+    
+    # More evenly distributed connection points
+    $positions = @('0.2', '0.5', '0.8')
+    
+    foreach ($pos in $positions) {
+        # Left side
+        Add-SingleConnectionPoint -Shape $Shape -X "0" -Y "$pos*Height"
+        
+        # Right side  
+        Add-SingleConnectionPoint -Shape $Shape -X "Width" -Y "$pos*Height"
+        
+        # Top side
+        Add-SingleConnectionPoint -Shape $Shape -X "$pos*Width" -Y "Height"
+        
+        # Bottom side
+        Add-SingleConnectionPoint -Shape $Shape -X "$pos*Width" -Y "0"
+    }
+    
+    # Add corner connection points
+    Add-SingleConnectionPoint -Shape $Shape -X "0" -Y "0"           # Bottom-left
+    Add-SingleConnectionPoint -Shape $Shape -X "Width" -Y "0"       # Bottom-right
+    Add-SingleConnectionPoint -Shape $Shape -X "0" -Y "Height"      # Top-left
+    Add-SingleConnectionPoint -Shape $Shape -X "Width" -Y "Height"  # Top-right
+}
 
-    # Add a control point centered under the shape to allow control of shape's text position
-    $Shape.AddSection([VisSectionIndices]::visSectionControls) | Out-Null
+function Add-SingleConnectionPoint {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Shape,
+        [Parameter(Mandatory = $true)]
+        [string]$X,
+        [Parameter(Mandatory = $true)]
+        [string]$Y
+    )
+    
+    $Shape.AddRow([VisSectionIndices]::visSectionConnectionPts, [VisRowIndices]::visRowLast, [VisRowTags]::visTagDefault) | Out-Null
+    $rowIndex = $Shape.RowCount([VisSectionIndices]::visSectionConnectionPts) - 1
+    $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctX).FormulaU = $X
+    $Shape.CellsSRC([VisSectionIndices]::visSectionConnectionPts, $rowIndex, [VisCellIndices]::visCnnctY).FormulaU = $Y
+}
+
+function Set-ConnectorBehavior {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Shape
+    )
+    
+    # Make dynamic connectors connect to connection points instead of shape geometry
+    $Shape.CellsSRC(
+        [VisSectionIndices]::visSectionObject, 
+        [VisRowIndices]::visRowShapeLayout, 
+        [VisCellIndices]::visSLOConFixedCode
+    ).FormulaU = [VisCellVals]::visSLOFixedConnPtsIgnore
+}
+
+function Add-TextControl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Shape
+    )
+    
+    if (-not $Shape.SectionExists([VisSectionIndices]::visSectionControls, $false)) {
+        $Shape.AddSection([VisSectionIndices]::visSectionControls) | Out-Null
+    }
+    
     $Shape.AddRow([VisSectionIndices]::visSectionControls, [VisRowIndices]::visRowLast, [VisRowTags]::visTagDefault) | Out-Null
+    
+    # Improved text control positioning formulas
     $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlX).FormulaU = "Width*0.5"
-    $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlY).FormulaU = "-0.5*(ABS(SIN(Angle))*TxtWidth+ABS(COS(Angle))*TxtHeight)"
+    $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlY).FormulaU = "-0.25 in"
     $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlXDyn).FormulaU = "Width*0.5"
     $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlYDyn).FormulaU = "Height*0.5"
-    $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlXCon).FormulaU = "(Controls.Row_1>Width*0.5)*2+2+IF(OR(HideText,STRSAME(SHAPETEXT(TheText),`"`")),5,0)"
-    $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlYCon).FormulaU = "(Controls.Row_1.Y>Height*0.5)*2+2"
+    $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlXCon).FormulaU = "2"
+    $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlYCon).FormulaU = "2"
     $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlGlue).FormulaU = "TRUE"
-    $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlTip).FormulaU = "`"Reposition text`""
+    $Shape.CellsSRC([VisSectionIndices]::visSectionControls, 0, [VisCellIndices]::visCtlTip).FormulaU = '"Reposition text"'
+}
 
-    # Set shapes's text font and color
-    $Shape.CellsSRC([VisSectionIndices]::visSectionCharacter, 0, [VisCellIndices]::visCharacterFont).FormulaU = "FONT(""Tahoma"")"
-    $Shape.CellsSRC([VisSectionIndices]::visSectionCharacter, 0, [VisCellIndices]::visCharacterSize).FormulaU = "8 pt"
-    $Shape.CellsSRC([VisSectionIndices]::visSectionCharacter, 0, [VisCellIndices]::visCharacterColor).FormulaU = "IF(LUM(THEMEVAL())>200,0,THEMEVAL(`"TextColor`",0))"
+function Set-TextFormatting {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Shape
+    )
+    
+    # Ensure character section exists
+    if (-not $Shape.SectionExists([VisSectionIndices]::visSectionCharacter, $false)) {
+        $Shape.AddSection([VisSectionIndices]::visSectionCharacter) | Out-Null
+        $Shape.AddRow([VisSectionIndices]::visSectionCharacter, [VisRowIndices]::visRowLast, [VisRowTags]::visTagDefault) | Out-Null
+    }
+    
+    # Set modern font and styling
+    $Shape.CellsSRC([VisSectionIndices]::visSectionCharacter, 0, [VisCellIndices]::visCharacterFont).FormulaU = "FONT(`"$script:DefaultFontName`")"
+    $Shape.CellsSRC([VisSectionIndices]::visSectionCharacter, 0, [VisCellIndices]::visCharacterSize).FormulaU = "`"$script:DefaultFontSize`""
+    $Shape.CellsSRC([VisSectionIndices]::visSectionCharacter, 0, [VisCellIndices]::visCharacterColor).FormulaU = "RGB(50,50,50)"
+}
 
-    # Set shape's text transformation properties
-    $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowTextXForm, [VisCellIndices]::visXFormWidth).FormulaU = "IF(TextDirection=0,TEXTWIDTH(TheText),TEXTHEIGHT(TheText,TEXTWIDTH(TheText)))"
-    $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowTextXForm, [VisCellIndices]::visXFormHeight).FormulaU = "IF(TextDirection=1,TEXTWIDTH(TheText),TEXTHEIGHT(TheText,TEXTWIDTH(TheText)))"
-    $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowTextXForm, [VisCellIndices]::visXFormAngle).FormulaU = "IF(BITXOR(FlipX,FlipY),1,-1)*Angle"
+function Set-TextTransformation {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Shape
+    )
+    
+    # Improved text transformation with better positioning
+    $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowTextXForm, [VisCellIndices]::visXFormWidth).FormulaU = "MAX(TEXTWIDTH(TheText), 0.5 in)"
+    $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowTextXForm, [VisCellIndices]::visXFormHeight).FormulaU = "TEXTHEIGHT(TheText, TxtWidth)"
+    $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowTextXForm, [VisCellIndices]::visXFormAngle).FormulaU = "0 deg"
     $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowTextXForm, [VisCellIndices]::visXFormPinX).FormulaU = "Controls.Row_1"
     $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowTextXForm, [VisCellIndices]::visXFormPinY).FormulaU = "Controls.Row_1.Y"
     $Shape.CellsSRC([VisSectionIndices]::visSectionObject, [VisRowIndices]::visRowTextXForm, [VisCellIndices]::visXFormLocPinX).FormulaU = "TxtWidth*0.5"
@@ -159,74 +360,144 @@ function Set-ShapeData {
 }
 
 function New-VisioStencil {
-    [CmdletBinding()]
+    [CmdletBinding(SupportsShouldProcess)]
     param(
-        [Parameter(ValueFromPipeline = $true)]
+        [Parameter(ValueFromPipeline = $true, ValueFromPipelineByPropertyName = $true)]
         [ValidateScript({
-            if (-Not (Test-Path $_ -PathType Leaf)) {
-                throw "Path $_ does not exist or is not a file."
+            if (-not (Test-Path $_ -PathType Leaf)) {
+                throw "File '$_' does not exist."
             }
-            if ($_ -notmatch '\.svg$') {
-                throw "File $_ is not an SVG file."
+            if ([System.IO.Path]::GetExtension($_) -ne '.svg') {
+                throw "File '$_' is not an SVG file."
             }
             return $true
         })]
-        [string[]]$svgPath,
+        [Alias("FullName")]
+        [string[]]$SvgPath,
 
         [Parameter(Mandatory = $true)]
         [ValidateNotNullOrEmpty()]
-        [string]$stencilPath
+        [string]$StencilPath,
+        
+        [ValidateSet("vssx", "vss")]
+        [string]$StencilType = $script:DefaultStencilType,
+        
+        [switch]$Force
     )
 
     Begin {
+        $visioApplication = $null
+        $visioStencil = $null
+        $importedNames = @{}
+        $successCount = 0
+        $failureCount = 0
+        $allSvgFiles = @()
+        
+        # Check if output file already exists
+        if ((Test-Path $StencilPath) -and -not $Force -and -not $PSCmdlet.ShouldProcess($StencilPath, "Overwrite existing stencil")) {
+            throw "Stencil file '$StencilPath' already exists. Use -Force to overwrite."
+        }
+        
         try {
-            $visioApplication, $visioStencil = Initialize-VisioStencil
-            $visioMaster = $visioStencil.Masters
-            $i = 0
+            Write-Host "Initializing Visio..." -ForegroundColor Green
+            $visioApplication, $visioStencil = Initialize-VisioStencil -StencilType $StencilType
+            Write-Verbose "Visio initialized successfully"
         }
         catch {
-            Write-Error "Failed to initialise Visio: $_"
+            Write-Error "Failed to initialize Visio: $_"
             return
         }
     }
 
     Process {
-        foreach ($svgfile in $svgPath) {
-            if ($svgPath.Count -gt 1) {
-                Write-Progress -ParentId 1 -Id 100 -PercentComplete ($i / $svgPath.Count * 100) -Activity "Creating Visio stencil" -Status "Importing SVG $($i + 1) of $($svgPath.Count)"
-            }
-
-            try {
-                Import-SvgFile -svgFile $svgfile -VisioMaster ([ref]$visioMaster)
-            }
-            catch {
-                Write-Warning "Failed to process SVG file '$svgfile': $_"
-            }
-
-            $i++
-        }
+        $allSvgFiles += $SvgPath
     }
-
+    
     End {
-        if ($svgPath.Count -gt 1) { Write-Progress -Id 100 -Activity "Importing SVG" -Completed }
-
-        try {
-            $resolvedStencilPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($stencilPath)
-            $visioStencil.SaveAs($resolvedStencilPath) | Out-Null
-            Write-Host "Stencil saved: '$resolvedStencilPath'."
+        if ($allSvgFiles.Count -eq 0) {
+            Write-Warning "No SVG files provided for import."
+            return
         }
-        catch {
-            Write-Error "Failed to save stencil: $_"
+        
+        $totalFiles = $allSvgFiles.Count
+        Write-Host "Processing $totalFiles SVG file$(if($totalFiles -gt 1){'s'})..." -ForegroundColor Green
+        
+        try {
+            for ($i = 0; $i -lt $totalFiles; $i++) {
+                $svgFile = [System.IO.FileInfo]$allSvgFiles[$i]
+                
+                if ($totalFiles -gt 1) {
+                    $percentComplete = [math]::Round(($i / $totalFiles) * 100, 1)
+                    Write-Progress -Id 1 -Activity "Creating Visio Stencil" -Status "Processing: $($svgFile.Name)" -PercentComplete $percentComplete
+                }
+
+                try {
+                    if ($PSCmdlet.ShouldProcess($svgFile.FullName, "Import SVG")) {
+                        $masterName = Import-SvgFile -SvgFile $svgFile -VisioMasters $visioStencil.Masters -ImportedNames $importedNames
+                        $successCount++
+                        Write-Host "  ✓ Imported: $($svgFile.Name) → $masterName" -ForegroundColor DarkGreen
+                    }
+                }
+                catch {
+                    $failureCount++
+                    Write-Warning "  ✗ Failed to import: $($svgFile.Name) - $($_.Exception.Message)"
+                }
+            }
         }
         finally {
-            $visioStencil.Close()
-            $visioApplication.Quit()
+            if ($totalFiles -gt 1) { 
+                Write-Progress -Id 1 -Activity "Creating Visio Stencil" -Completed 
+            }
+        }
 
-            Close-ComObject $visioStencil
-            Close-ComObject $visioApplication
+        # Save the stencil
+        try {
+            if ($PSCmdlet.ShouldProcess($StencilPath, "Save stencil")) {
+                $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StencilPath)
+                
+                # Ensure directory exists
+                $parentDir = Split-Path $resolvedPath -Parent
+                if ($parentDir -and -not (Test-Path $parentDir)) {
+                    New-Item -Path $parentDir -ItemType Directory -Force | Out-Null
+                }
+                
+                Write-Host "Saving stencil..." -ForegroundColor Green
+                $visioStencil.SaveAs($resolvedPath) | Out-Null
+                
+                Write-Host "`nStencil creation completed!" -ForegroundColor Green
+                Write-Host "  Location: $resolvedPath" -ForegroundColor Cyan
+                Write-Host "  Successfully imported: $successCount shapes" -ForegroundColor Green
+                if ($failureCount -gt 0) {
+                    Write-Host "  Failed imports: $failureCount shapes" -ForegroundColor Yellow
+                }
+            }
+        }
+        catch {
+            Write-Error "Failed to save stencil to '$StencilPath': $($_.Exception.Message)"
+        }
+        finally {
+            # Cleanup
+            Write-Verbose "Cleaning up Visio resources..."
+            
+            if ($visioStencil) {
+                try { $visioStencil.Close() } catch { }
+                Close-ComObject $visioStencil
+            }
+            
+            if ($visioApplication) {
+                try { $visioApplication.Quit() } catch { }
+                Close-ComObject $visioApplication
+            }
 
+            # Force garbage collection
             [GC]::Collect()
             [GC]::WaitForPendingFinalizers()
+            [GC]::Collect()
+            
+            Write-Verbose "Cleanup completed"
         }
     }
 }
+
+# Export the main function
+Export-ModuleMember -Function New-VisioStencil
